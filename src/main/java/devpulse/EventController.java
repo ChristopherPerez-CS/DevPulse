@@ -18,10 +18,12 @@ public class EventController {
 
     private final JdbcClient jdbc;
     private final EventFeed feed;
+    private final OverlapDetector overlaps;
 
-    EventController(JdbcClient jdbc, EventFeed feed) {
+    EventController(JdbcClient jdbc, EventFeed feed, OverlapDetector overlaps) {
         this.jdbc = jdbc;
         this.feed = feed;
+        this.overlaps = overlaps;
     }
 
     @GetMapping("/events")
@@ -35,6 +37,11 @@ public class EventController {
                         rs.getString("author"), parseFiles(rs.getString("files")),
                         rs.getTimestamp("received_at").toInstant()))
                 .list();
+    }
+
+    @GetMapping("/overlaps")
+    List<Overlap> currentOverlaps() {
+        return overlaps.current();
     }
 
     @GetMapping(value = "/events/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

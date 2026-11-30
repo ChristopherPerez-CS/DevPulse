@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -189,6 +190,45 @@ class WebhookTest {
         send("push", "d2", sign(bob), bob).andExpect(status().isCreated());
 
         assertFalse(stream.getResponse().getContentAsString().contains("event:overlap"));
+    }
+
+    @Test
+    void overlapsEndpointListsCurrentConflicts() throws Exception {
+        send("push", "d1", sign(PUSH), PUSH).andExpect(status().isCreated()); // alice on feature-x: a, b, c
+        String bob = push("feature-y", "bob", "b.txt");
+        send("push", "d2", sign(bob), bob).andExpect(status().isCreated());
+
+        mvc.perform(get("/overlaps"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].repo").value("acme/app"))
+                .andExpect(jsonPath("$[0].branch").value("feature-x"))
+                .andExpect(jsonPath("$[0].author").value("alice"))
+                .andExpect(jsonPath("$[0].otherBranch").value("feature-y"))
+                .andExpect(jsonPath("$[0].otherAuthor").value("bob"))
+                .andExpect(jsonPath("$[0].files[0]").value("b.txt"));
+    }
+
+    @Test
+    void overlapsEndpointIsEmptyWithoutConflicts() throws Exception {
+        send("push", "d1", sign(PUSH), PUSH).andExpect(status().isCreated());
+
+        mvc.perform(get("/overlaps"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
+    void dashboardOriginMayReadTheFeed() throws Exception {
+        mvc.perform(get("/events").header("Origin", "http://localhost:3000"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:3000"));
+    }
+
+    @Test
+    void otherOriginsAreBlocked() throws Exception {
+        mvc.perform(get("/events").header("Origin", "http://evil.example"))
+                .andExpect(status().isForbidden());
     }
 
     private long count() {
