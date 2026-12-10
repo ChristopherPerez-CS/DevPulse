@@ -8,25 +8,28 @@ A live dashboard for small dev teams. It pulls GitHub activity (who pushed what,
 
 Work in progress.
 
-| Piece                                              | State   |
-| -------------------------------------------------- | ------- |
-| Webhook receiver (HMAC verification, dedup)        | Done    |
-| PostgreSQL storage with Flyway migrations          | Done    |
-| Integration tests against real Postgres (Testcontainers) | Done |
-| GitHub Actions CI                                  | Done    |
-| Live feed (`GET /events` + Server-Sent Events)     | Done    |
-| File-overlap detection across open branches        | Planned |
-| Next.js UI                                         | Planned |
-| Diff view (GitHub API)                             | Planned |
-| Dockerfile, full-stack compose, deployment         | Planned |
+| Piece                                                    | State   |
+| -------------------------------------------------------- | ------- |
+| Webhook receiver (HMAC verification, dedup)              | Done    |
+| PostgreSQL storage with Flyway migrations                | Done    |
+| Integration tests against real Postgres (Testcontainers) | Done    |
+| GitHub Actions CI                                        | Done    |
+| Live feed (`GET /events` + Server-Sent Events)           | Done    |
+| File-overlap detection across branches                   | Done    |
+| Next.js dashboard                                        | Done    |
+| Diff view (GitHub API)                                   | Planned |
+| Access control for the read endpoints                    | Planned |
+| Dockerfile, full-stack compose, deployment               | Planned |
 
 ## Stack
 
-Spring Boot, PostgreSQL, Flyway, Next.js (planned), Docker, GitHub Actions.
+Spring Boot, PostgreSQL, Flyway, Next.js (TypeScript), Docker, GitHub Actions.
 
 ## Setup
 
-Requires Java 17+, Maven, and Docker.
+Requires Java 17+, Maven, Node 20+, and Docker.
+
+**Backend**
 
 ```
 docker compose up -d
@@ -34,9 +37,42 @@ export GITHUB_WEBHOOK_SECRET=<your-secret>      # PowerShell: $env:GITHUB_WEBHOO
 mvn spring-boot:run
 ```
 
-The app refuses to start if `GITHUB_WEBHOOK_SECRET` is missing or blank. Flyway creates the `events` table on startup.
+The app refuses to start if `GITHUB_WEBHOOK_SECRET` is missing or blank. Flyway creates the schema on startup.
 
-To receive real events, add a webhook in your GitHub repo: payload URL `https://<host>/webhook`, content type `application/json`, the same secret, and the **push** event. For local testing, expose the app with a tunnel such as smee.io or ngrok.
+**Dashboard**
+
+```
+cd web
+npm install
+npm run dev
+```
+
+Open http://localhost:3000 (use `localhost`, which is the allowed CORS origin).
+
+**Try it without GitHub**
+
+`scripts/send-push.ps1` sends correctly signed fake pushes. With the same secret exported:
+
+```
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\send-push.ps1 -Author alice -Branch feature-x -Files src/app.js
+.\scripts\send-push.ps1 -Author bob -Branch feature-y -Files src/app.js
+```
+
+The second push raises an overlap warning on the dashboard.
+
+**Real GitHub events**
+
+Add a webhook in your GitHub repo: payload URL `https://<host>/webhook`, content type `application/json`, the same secret, and the **push** event. For local testing, expose the app with a tunnel such as smee.io or ngrok.
+
+## Configuration
+
+| Setting                                  | Purpose                                         | Default                                |
+| ---------------------------------------- | ----------------------------------------------- | -------------------------------------- |
+| `GITHUB_WEBHOOK_SECRET`                  | Shared secret for HMAC verification (required)  | none                                   |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD`       | Database connection                             | local `docker-compose.yml` values      |
+| `devpulse.allowed-origin`                | Origin allowed to read the feed from a browser  | `http://localhost:3000`                |
+| `NEXT_PUBLIC_API_URL` (dashboard)        | Where the dashboard finds the API               | `http://localhost:8080`                |
 
 ## Tests
 
@@ -44,28 +80,47 @@ To receive real events, add a webhook in your GitHub repo: payload URL `https://
 mvn test
 ```
 
-Docker must be running. The tests start a throwaway `postgres:16` container with Testcontainers, so deduplication is verified against a real primary-key constraint rather than a mock.
+Docker must be running. The tests start a throwaway `postgres:16` container with Testcontainers, so deduplication and overlap queries are verified against a real database rather than a mock. CI also lints and builds the dashboard.
 
 **Docker Desktop with Engine 29 on Windows:** older Testcontainers versions can fail with `Could not find a valid Docker environment` because the engine rejects their default API version. CI works around this by writing `api.version=1.44` to `~/.docker-java.properties`; do the same locally if you see the error.
 
-## Webhook behavior
+## API
 
-`POST /webhook`
+| Endpoint               | Description                                                                 |
+| ---------------------- | --------------------------------------------------------------------------- |
+| `POST /webhook`        | GitHub push events (signed, deduplicated)                                   |
+| `GET /events?limit=50` | Most recent stored pushes, newest first (max 200)                           |
+| `GET /events/stream`   | Server-Sent Events: `push` for each new push, `overlap` for each new conflict |
+| `GET /overlaps`        | All current conflicts, one entry per pair of branches                       |
+
+### Webhook responses
 
 | Response | Meaning                                                                 |
 | -------- | ----------------------------------------------------------------------- |
 | `401`    | Missing or invalid `X-Hub-Signature-256`                                |
 | `400`    | Missing delivery ID or event type, or malformed payload                 |
 | `200`    | Valid but ignored (non-push events, tag pushes) or a duplicate delivery |
-| `201`    | New push event stored                                                   |
+| `201`    | New push event stored and broadcast                                     |
 | `500`    | Storage error; GitHub will retry the delivery                           |
 
-Each stored event records the delivery ID, repo, branch, author, changed files, and received time.
+### What counts as an overlap
+
+Two pushes in the same repo overlap when they are on **different branches**, by **different authors**, and change at least one **file in common**, within the last 7 days. Two people on the same branch, or one person on two branches, are not flagged.
 
 ## Design notes
 
 - **Authenticate before parsing.** The HMAC-SHA256 signature is computed over the raw request bytes and compared in constant time. Nothing is parsed or stored until it passes.
 - **Fail closed.** No secret, no startup.
-- **Deduplicate in the database.** `delivery_id` is the primary key and the insert uses `ON CONFLICT DO NOTHING`, so retried deliveries are safe even across restarts or multiple instances. There is no check-then-insert race.
-- **Plain SQL over an ORM.** The dedup logic is a single readable statement. Changed files are stored as `jsonb` so overlap queries can be done in SQL later.
-- **Schema as code.** Versioned Flyway migrations in `src/main/resources/db/migration`.
+- **Deduplicate in the database.** `delivery_id` is the primary key and the insert uses `ON CONFLICT DO NOTHING`, so retried deliveries are safe across restarts and multiple instances. There is no check-then-insert race.
+- **Save, then broadcast.** Clients never see an event that failed to store. Duplicate deliveries are neither stored nor broadcast twice.
+- **Overlap detection in SQL.** Changed files are stored as `jsonb`, so one query compares a new push against recent activity. A second Flyway migration adds the supporting index.
+- **Server-Sent Events over WebSockets.** The feed only flows server to browser, so SSE is enough: plain HTTP, no extra dependency, and the browser reconnects automatically.
+- **State first, then the stream.** The dashboard loads `/events` and `/overlaps` on every (re)connection and then follows the stream, so a refresh or a dropped connection never leaves it stale.
+- **Plain SQL over an ORM.** The key queries are short and easier to reason about as SQL.
+
+## Known limitations
+
+- The read endpoints are unauthenticated. Access control comes before any public deployment.
+- GitHub doesn't report merges, so merged or deleted branches keep triggering warnings until the 7-day window passes.
+- GitHub includes at most 20 commits in a push payload, so very large pushes can undercount changed files.
+- Connected clients are tracked in one server's memory, so the live feed assumes a single instance. Scaling out would need a shared channel such as Postgres `LISTEN/NOTIFY`.
