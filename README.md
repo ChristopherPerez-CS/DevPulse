@@ -18,7 +18,7 @@ Work in progress.
 | File-overlap detection across branches                   | Done    |
 | Next.js dashboard                                        | Done    |
 | Diff view (GitHub API)                                   | Done    |
-| Access control for the read endpoints                    | Planned |
+| Access control for the read endpoints                    | Done    |
 | Dockerfile, full-stack compose, deployment               | Planned |
 
 ## Stack
@@ -34,10 +34,11 @@ Requires Java 17+, Maven, Node 20+, and Docker.
 ```
 docker compose up -d
 export GITHUB_WEBHOOK_SECRET=<your-secret>      # PowerShell: $env:GITHUB_WEBHOOK_SECRET="<your-secret>"
+export DASHBOARD_PASSWORD=<12-or-more-characters>   # PowerShell: $env:DASHBOARD_PASSWORD="<12-or-more-characters>"
 mvn spring-boot:run
 ```
 
-The app refuses to start if `GITHUB_WEBHOOK_SECRET` is missing or blank. Flyway creates the schema on startup.
+The app refuses to start if `GITHUB_WEBHOOK_SECRET` or `DASHBOARD_PASSWORD` (12+ characters) is missing. Flyway creates the schema on startup.
 
 **Dashboard**
 
@@ -47,7 +48,7 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000 (use `localhost`, which is the allowed CORS origin).
+Open http://localhost:3000 (use `localhost`, which is the allowed CORS origin) and sign in with the dashboard password.
 
 **Try it without GitHub**
 
@@ -70,6 +71,8 @@ Add a webhook in your GitHub repo: payload URL `https://<host>/webhook`, content
 | Setting                                  | Purpose                                         | Default                                |
 | ---------------------------------------- | ----------------------------------------------- | -------------------------------------- |
 | `GITHUB_WEBHOOK_SECRET`                  | Shared secret for HMAC verification (required)  | none                                   |
+| `DASHBOARD_PASSWORD`                     | Shared password for the dashboard (required, 12+ characters) | none |
+| `SESSION_COOKIE_SECURE`                  | Set to `true` when served over HTTPS            | `false`                                |
 | `DB_URL`, `DB_USER`, `DB_PASSWORD`       | Database connection                             | local `docker-compose.yml` values      |
 | `devpulse.allowed-origin`                | Origin allowed to read the feed from a browser  | `http://localhost:3000`                |
 | `NEXT_PUBLIC_API_URL` (dashboard)        | Where the dashboard finds the API               | `http://localhost:8080`                |
@@ -88,6 +91,8 @@ Docker must be running. The tests start a throwaway `postgres:16` container with
 
 ## API
 
+Every endpoint except `POST /webhook` and `POST /login` requires a signed-in session.
+
 | Endpoint               | Description                                                                 |
 | ---------------------- | --------------------------------------------------------------------------- |
 | `POST /webhook`        | GitHub push events (signed, deduplicated)                                   |
@@ -95,6 +100,9 @@ Docker must be running. The tests start a throwaway `postgres:16` container with
 | `GET /events/stream`   | Server-Sent Events: `push` for each new push, `overlap` for each new conflict |
 | `GET /overlaps`        | All current conflicts, one entry per pair of branches                       |
 | `GET /events/{delivery}/diff` | Changed files and patches for a push, fetched from GitHub and cached by commit ID |
+| `POST /login`          | Sign in with the team password (form fields `username=team`, `password`); sets a session cookie |
+| `POST /logout`         | End the session                                                             |
+| `GET /session`         | `204` when signed in, `401` otherwise                                       |
 
 ### Webhook responses
 
@@ -122,14 +130,15 @@ Two pushes in the same repo overlap when they are on **different branches**, by 
 - **Plain SQL over an ORM.** The key queries are short and easier to reason about as SQL.
 - **Diffs cached by commit ID.** A diff between two commits never changes, so each one costs at most one GitHub API call and is then served from the database.
 - **No token needed for public repos.** The token is optional: it raises the GitHub rate limit from 60 to 5,000 requests per hour and unlocks private repos. It is read from an environment variable and never sent to the browser.
+- **Library for sessions, hand-written for the webhook.** Login and sessions use Spring Security (cookie is `HttpOnly` and `SameSite=Lax`, the password is bcrypt-hashed at startup and must be 12+ characters). The webhook signature check stays hand-written because it must run on the raw bytes before anything is parsed.
 
 ## Known limitations
 
-- The read endpoints are unauthenticated. Access control comes before any public deployment.
+- Access uses one shared team password, so there is no per-user identity and no login rate limiting (put a rate-limiting proxy in front when deploying). "Sign in with GitHub" is the natural next step.
 - GitHub doesn't report merges, so merged or deleted branches keep triggering warnings until the 7-day window passes.
 - GitHub includes at most 20 commits in a push payload, so very large pushes can undercount changed files.
 - Connected clients are tracked in one server's memory, so the live feed assumes a single instance. Scaling out would need a shared channel such as Postgres `LISTEN/NOTIFY`.
-- If a GitHub token is configured, the diff endpoint serves code from private repositories to anyone who can reach the server. Add access control before using a token on a public deployment.
+- Anyone with the team password can read diffs from every repository the configured GitHub token can access. Use a fine-grained, read-only token limited to the repositories you want to share.
 - Diffs show at most 50 files per push, and the first push to a new branch shows only its latest commit.
 - Authentication uses a personal access token. A GitHub App (short-lived, per-installation tokens that scale with the number of repositories) is the better production choice.
 - Unlike IDE-based tools such as GitLive, DevPulse only sees work that has been pushed to GitHub, not local or unpushed changes.

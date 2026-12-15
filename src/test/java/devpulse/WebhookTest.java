@@ -3,9 +3,9 @@ package devpulse;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -28,6 +28,9 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpSession;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -39,7 +42,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-@SpringBootTest(properties = "devpulse.webhook-secret=test-secret")
+@SpringBootTest(properties = {"devpulse.webhook-secret=test-secret", "devpulse.dashboard-password=test-password-123"})
 @AutoConfigureMockMvc
 @Testcontainers
 class WebhookTest {
@@ -107,11 +110,15 @@ class WebhookTest {
          "commits":[{"added":["a.txt"],"modified":["b.txt"],"removed":[]},
                     {"added":[],"modified":["b.txt"],"removed":["c.txt"]}]}""";
 
+    static final String PASSWORD = "test-password-123";
+
     @Autowired MockMvc mvc;
+    MockHttpSession session; // a signed-in session, created before each test
     @Autowired JdbcClient jdbc;
 
     @BeforeEach
-    void reset() {
+    void reset() throws Exception {
+        session = login();
         jdbc.sql("DELETE FROM events").update();
         jdbc.sql("DELETE FROM diff_cache").update();
         githubCalls.set(0);
@@ -286,7 +293,8 @@ class WebhookTest {
     void dashboardOriginMayReadTheFeed() throws Exception {
         mvc.perform(get("/events").header("Origin", "http://localhost:3000"))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:3000"));
+                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:3000"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"));
     }
 
     @Test
@@ -354,6 +362,48 @@ class WebhookTest {
         mvc.perform(get("/events"))
                 .andExpect(jsonPath("$[?(@.delivery=='d1')].diffAvailable").value(false))
                 .andExpect(jsonPath("$[?(@.delivery=='d2')].diffAvailable").value(true));
+    }
+
+    @Test
+    void feedEndpointsRequireLogin() throws Exception {
+        for (String path : List.of("/events", "/overlaps", "/events/stream", "/events/d1/diff", "/session")) {
+            mvc.perform(MockMvcRequestBuilders.get(path)).andExpect(status().isUnauthorized());
+        }
+    }
+
+    @Test
+    void wrongPasswordIsRejected() throws Exception {
+        mvc.perform(post("/login").param("username", "team").param("password", "not-the-password"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(MockMvcRequestBuilders.get("/session")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void signingInUnlocksTheFeedAndSigningOutLocksItAgain() throws Exception {
+        mvc.perform(get("/session")).andExpect(status().isNoContent());
+        mvc.perform(get("/events")).andExpect(status().isOk());
+
+        mvc.perform(post("/logout").session(session)).andExpect(status().isNoContent());
+        mvc.perform(get("/session")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void shortDashboardPasswordsAreRefused() {
+        assertThrows(IllegalStateException.class,
+                () -> new SecurityConfig().users("short", new BCryptPasswordEncoder()));
+    }
+
+    // The webhook tests above never sign in: GitHub cannot, and the HMAC signature is what protects that endpoint.
+
+    private MockHttpSession login() throws Exception {
+        MvcResult result = mvc.perform(post("/login").param("username", "team").param("password", PASSWORD))
+                .andExpect(status().isNoContent()).andReturn();
+        return (MockHttpSession) result.getRequest().getSession(false);
+    }
+
+    /** Shadows the static import so every feed request below is made from the signed-in session. */
+    private MockHttpServletRequestBuilder get(String url) {
+        return MockMvcRequestBuilders.get(url).session(session);
     }
 
     private long count() {

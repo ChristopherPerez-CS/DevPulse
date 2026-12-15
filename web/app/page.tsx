@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
 const MAX_EVENTS = 100;
@@ -41,6 +41,7 @@ type DiffState =
   | { kind: "ready"; diff: Diff };
 
 type Status = "connecting" | "live" | "reconnecting" | "offline";
+type Auth = "checking" | "anonymous" | "authenticated";
 
 const STATUS_LABEL: Record<Status, string> = {
   connecting: "Connecting",
@@ -50,20 +51,35 @@ const STATUS_LABEL: Record<Status, string> = {
 };
 
 const DIFF_ERRORS: Record<number, string> = {
+  401: "Your session expired. Reload the page and sign in again.",
   404: "No diff available. The repository may be private (the server needs a GitHub token), or the commits no longer exist.",
   503: "GitHub's rate limit was reached. Try again later.",
   502: "GitHub could not be reached or returned an error.",
 };
 
+class Unauthorized extends Error {}
+
+// Every request carries the session cookie.
 async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(`${API}${path}`);
+  const res = await fetch(`${API}${path}`, { credentials: "include" });
+  if (res.status === 401) throw new Unauthorized();
   if (!res.ok) throw new Error(`${path} failed with ${res.status}`);
   return res.json();
 }
 
+// true: signed in, false: not signed in, null: the server could not be reached.
+async function checkSession(): Promise<boolean | null> {
+  try {
+    const res = await fetch(`${API}/session`, { credentials: "include" });
+    return res.ok;
+  } catch {
+    return null;
+  }
+}
+
 async function loadDiff(delivery: string): Promise<DiffState> {
   try {
-    const res = await fetch(`${API}/events/${encodeURIComponent(delivery)}/diff`);
+    const res = await fetch(`${API}/events/${encodeURIComponent(delivery)}/diff`, { credentials: "include" });
     if (res.ok) return { kind: "ready", diff: await res.json() };
     return { kind: "error", message: DIFF_ERRORS[res.status] ?? "Could not load this diff." };
   } catch {
@@ -189,28 +205,99 @@ function EventCard({ e, flagged }: { e: Push; flagged: boolean }) {
   );
 }
 
-export default function Dashboard() {
+function LoginForm({ onSignedIn }: { onSignedIn: () => void }) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const inputId = useId();
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API}/login`, {
+        method: "POST",
+        credentials: "include",
+        body: new URLSearchParams({ username: "team", password }),
+      });
+      if (res.ok) {
+        onSignedIn();
+        return;
+      }
+      setError(res.status === 401 ? "Wrong password." : "Sign-in failed. Try again.");
+    } catch {
+      setError("Could not reach the server.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="page login">
+      <h1>DevPulse</h1>
+      <form onSubmit={submit} className="card">
+        <label htmlFor={inputId}>Team password</label>
+        <input
+          id={inputId}
+          type="password"
+          autoComplete="current-password"
+          required
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+        />
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button type="submit" className="primary" disabled={busy}>
+          {busy ? "Signing in…" : "Sign in"}
+        </button>
+      </form>
+    </main>
+  );
+}
+
+function Dashboard({ onSignedOut }: { onSignedOut: () => void }) {
   const [events, setEvents] = useState<Push[]>([]);
   const [overlaps, setOverlaps] = useState<Overlap[]>([]);
   const [status, setStatus] = useState<Status>("connecting");
 
+  const handleError = useCallback(
+    (err: unknown) => {
+      if (err instanceof Unauthorized) onSignedOut();
+      else console.error(err);
+    },
+    [onSignedOut],
+  );
+
   const loadOverlaps = useCallback(() => {
-    getJson<Overlap[]>("/overlaps").then(setOverlaps).catch(console.error);
-  }, []);
+    getJson<Overlap[]>("/overlaps").then(setOverlaps).catch(handleError);
+  }, [handleError]);
 
   useEffect(() => {
-    const source = new EventSource(`${API}/events/stream`);
+    const source = new EventSource(`${API}/events/stream`, { withCredentials: true });
 
     // Runs on the first connection and on every automatic reconnect, which also fills any gap.
     source.onopen = () => {
       setStatus("live");
       getJson<Push[]>("/events")
         .then((list) => setEvents((prev) => merge(prev, list)))
-        .catch(console.error);
+        .catch(handleError);
       loadOverlaps();
     };
-    source.onerror = () =>
-      setStatus(source.readyState === EventSource.CLOSED ? "offline" : "reconnecting");
+    source.onerror = () => {
+      if (source.readyState !== EventSource.CLOSED) {
+        setStatus("reconnecting");
+        return;
+      }
+      // The browser gave up. Find out whether the session ended or the server is simply unreachable.
+      setStatus("offline");
+      checkSession().then((signedIn) => {
+        if (signedIn === false) onSignedOut();
+      });
+    };
 
     source.addEventListener("push", (e) => {
       const push: Push = JSON.parse((e as MessageEvent<string>).data);
@@ -220,20 +307,30 @@ export default function Dashboard() {
     source.addEventListener("overlap", loadOverlaps);
 
     return () => source.close();
-  }, [loadOverlaps]);
+  }, [handleError, loadOverlaps, onSignedOut]);
 
   const flagged = useMemo(
     () => new Set(overlaps.flatMap((o) => [`${o.repo}|${o.branch}`, `${o.repo}|${o.otherBranch}`])),
     [overlaps],
   );
 
+  async function signOut() {
+    await fetch(`${API}/logout`, { method: "POST", credentials: "include" }).catch(() => undefined);
+    onSignedOut();
+  }
+
   return (
     <main className="page">
       <header className="top">
         <h1>DevPulse</h1>
-        <span className={`status ${status}`} role="status">
-          {STATUS_LABEL[status]}
-        </span>
+        <div className="top-actions">
+          <span className={`status ${status}`} role="status">
+            {STATUS_LABEL[status]}
+          </span>
+          <button type="button" className="link-button" onClick={signOut}>
+            Sign out
+          </button>
+        </div>
       </header>
 
       <section aria-labelledby="overlaps-heading" aria-live="polite">
@@ -269,4 +366,29 @@ export default function Dashboard() {
       </section>
     </main>
   );
+}
+
+export default function Home() {
+  const [auth, setAuth] = useState<Auth>("checking");
+  const signedOut = useCallback(() => setAuth("anonymous"), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    checkSession().then((signedIn) => {
+      if (!cancelled) setAuth(signedIn ? "authenticated" : "anonymous");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (auth === "checking") {
+    return (
+      <main className="page">
+        <p className="muted">Loading…</p>
+      </main>
+    );
+  }
+  if (auth === "anonymous") return <LoginForm onSignedIn={() => setAuth("authenticated")} />;
+  return <Dashboard onSignedOut={signedOut} />;
 }

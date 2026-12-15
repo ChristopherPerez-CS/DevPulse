@@ -75,3 +75,15 @@ code { font: 0.85rem ui-monospace, SFMono-Regular, Consolas, monospace; backgrou
 .line.add { background: var(--add-bg); }
 .line.del { background: var(--del-bg); }
 .line.hunk { color: var(--muted); background: rgba(127, 127, 127, 0.12); }
+
+.top-actions { display: flex; align-items: center; gap: 10px; }
+.top-actions .link-button { margin-top: 0; }
+
+.login { max-width: 380px; }
+.login h1 { margin-bottom: 16px; }
+.login form { display: grid; gap: 10px; }
+.login label { font-weight: 600; }
+.login input { padding: 8px 10px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+.error { margin: 0; color: var(--bad); font-weight: 600; }
+.primary { padding: 8px 14px; font: inherit; font-weight: 600; color: var(--bg); background: var(--text); border: 0; border-radius: 6px; cursor: pointer; }
+.primary:disabled { opacity: 0.6; cursor: default; }
