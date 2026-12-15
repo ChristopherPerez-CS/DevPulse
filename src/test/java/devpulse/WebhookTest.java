@@ -1,6 +1,7 @@
 package devpulse;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,8 +12,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,6 +28,8 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -40,6 +48,60 @@ class WebhookTest {
     @ServiceConnection
     static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16");
 
+    static final String BEFORE = "a".repeat(40);
+    static final String AFTER = "b".repeat(40);
+    static final String MISSING = "c".repeat(40);
+    static final String ZERO = "0".repeat(40);
+
+    static final String COMPARE_JSON = """
+        {"files":[{"filename":"src/app.js","status":"modified","additions":2,"deletions":1,
+                   "patch":"@@ -1 +1,2 @@\\n-old\\n+new\\n+more"}]}""";
+    static final String COMMIT_JSON = """
+        {"files":[{"filename":"README.md","status":"added","additions":1,"deletions":0,
+                   "patch":"@@ -0,0 +1 @@\\n+hello"}]}""";
+
+    // A tiny local stand-in for api.github.com, so tests never touch the network.
+    static final AtomicInteger githubCalls = new AtomicInteger();
+    static final HttpServer github = startGithubStub();
+
+    static HttpServer startGithubStub() {
+        try {
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", ex -> {
+                githubCalls.incrementAndGet();
+                String path = ex.getRequestURI().getPath();
+                String json = path.equals("/repos/acme/app/compare/" + BEFORE + "..." + AFTER) ? COMPARE_JSON
+                        : path.equals("/repos/acme/app/commits/" + AFTER) ? COMMIT_JSON : null;
+                try (ex) {
+                    if (json == null) {
+                        ex.sendResponseHeaders(404, -1);
+                    } else {
+                        byte[] bytes = json.getBytes(UTF_8);
+                        ex.getResponseHeaders().add("Content-Type", "application/json");
+                        ex.sendResponseHeaders(200, bytes.length);
+                        ex.getResponseBody().write(bytes);
+                    }
+                }
+            });
+            server.start();
+            return server;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @DynamicPropertySource
+    static void githubStubUrl(DynamicPropertyRegistry registry) {
+        registry.add("devpulse.github-api-url", () -> "http://127.0.0.1:" + github.getAddress().getPort());
+    }
+
+    static String pushWithShas(String before, String after) {
+        return """
+            {"ref":"refs/heads/feature-x","before":"%s","after":"%s","repository":{"full_name":"acme/app"},
+             "sender":{"login":"alice"},"commits":[{"added":[],"modified":["src/app.js"],"removed":[]}]}"""
+                .formatted(before, after);
+    }
+
     static final String PUSH = """
         {"ref":"refs/heads/feature-x","repository":{"full_name":"acme/app"},"sender":{"login":"alice"},
          "commits":[{"added":["a.txt"],"modified":["b.txt"],"removed":[]},
@@ -51,6 +113,8 @@ class WebhookTest {
     @BeforeEach
     void reset() {
         jdbc.sql("DELETE FROM events").update();
+        jdbc.sql("DELETE FROM diff_cache").update();
+        githubCalls.set(0);
     }
 
     @Test
@@ -229,6 +293,67 @@ class WebhookTest {
     void otherOriginsAreBlocked() throws Exception {
         mvc.perform(get("/events").header("Origin", "http://evil.example"))
                 .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void diffIsFetchedFromGithubThenServedFromCache() throws Exception {
+        String body = pushWithShas(BEFORE, AFTER);
+        send("push", "d1", sign(body), body).andExpect(status().isCreated());
+
+        mvc.perform(get("/events/d1/diff"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scope").value("push"))
+                .andExpect(jsonPath("$.files[0].filename").value("src/app.js"))
+                .andExpect(jsonPath("$.files[0].additions").value(2))
+                .andExpect(jsonPath("$.files[0].patch", containsString("+new")));
+        assertEquals(1, githubCalls.get());
+
+        mvc.perform(get("/events/d1/diff")).andExpect(status().isOk());
+        assertEquals(1, githubCalls.get(), "second read should come from the cache");
+    }
+
+    @Test
+    void firstPushToANewBranchShowsTheTipCommit() throws Exception {
+        String body = pushWithShas(ZERO, AFTER);
+        send("push", "d1", sign(body), body).andExpect(status().isCreated());
+
+        mvc.perform(get("/events/d1/diff"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scope").value("commit"))
+                .andExpect(jsonPath("$.files[0].filename").value("README.md"));
+    }
+
+    @Test
+    void diffIsNotFoundWhenGithubDoesNotHaveTheCommits() throws Exception {
+        String body = pushWithShas(BEFORE, MISSING);
+        send("push", "d1", sign(body), body).andExpect(status().isCreated());
+
+        mvc.perform(get("/events/d1/diff")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void diffIsNotFoundForEventsWithoutCommitIds() throws Exception {
+        send("push", "d1", sign(PUSH), PUSH).andExpect(status().isCreated());
+
+        mvc.perform(get("/events/d1/diff")).andExpect(status().isNotFound());
+        assertEquals(0, githubCalls.get(), "no GitHub call without commit IDs");
+    }
+
+    @Test
+    void diffIsNotFoundForUnknownDeliveries() throws Exception {
+        mvc.perform(get("/events/nope/diff")).andExpect(status().isNotFound());
+        assertEquals(0, githubCalls.get());
+    }
+
+    @Test
+    void eventsReportWhetherADiffIsAvailable() throws Exception {
+        send("push", "d1", sign(PUSH), PUSH).andExpect(status().isCreated());
+        String withShas = pushWithShas(BEFORE, AFTER);
+        send("push", "d2", sign(withShas), withShas).andExpect(status().isCreated());
+
+        mvc.perform(get("/events"))
+                .andExpect(jsonPath("$[?(@.delivery=='d1')].diffAvailable").value(false))
+                .andExpect(jsonPath("$[?(@.delivery=='d2')].diffAvailable").value(true));
     }
 
     private long count() {

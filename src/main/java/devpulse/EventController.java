@@ -29,13 +29,13 @@ public class EventController {
     @GetMapping("/events")
     List<Event> recent(@RequestParam(defaultValue = "50") int limit) {
         return jdbc.sql("""
-                SELECT delivery_id, repo, branch, author, CAST(files AS text) AS files, received_at
+                SELECT delivery_id, repo, branch, author, CAST(files AS text) AS files, received_at, after_sha
                 FROM events ORDER BY received_at DESC LIMIT :limit""")
                 .param("limit", Math.max(1, Math.min(limit, 200)))
                 .query((rs, i) -> new Event(
                         rs.getString("delivery_id"), rs.getString("repo"), rs.getString("branch"),
                         rs.getString("author"), parseFiles(rs.getString("files")),
-                        rs.getTimestamp("received_at").toInstant()))
+                        rs.getTimestamp("received_at").toInstant(), rs.getString("after_sha") != null))
                 .list();
     }
 

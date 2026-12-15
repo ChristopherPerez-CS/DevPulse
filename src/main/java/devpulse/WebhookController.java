@@ -12,6 +12,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import org.slf4j.Logger;
@@ -31,6 +32,8 @@ public class WebhookController {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String HMAC = "HmacSHA256";
     private static final String BRANCH_PREFIX = "refs/heads/";
+    private static final Pattern SHA = Pattern.compile("[0-9a-f]{40}");
+    private static final String ZERO_SHA = "0".repeat(40);
 
     private final byte[] secret;
     private final JdbcClient jdbc;
@@ -79,6 +82,10 @@ public class WebhookController {
         if (repo.isBlank() || author.isBlank()) return ResponseEntity.badRequest().build();
         String branch = ref.substring(BRANCH_PREFIX.length());
 
+        String before = sha(p.path("before").asText(""));
+        String after = sha(p.path("after").asText(""));
+        if (ZERO_SHA.equals(after)) after = null; // branch deletion: nothing to diff
+
         Set<String> files = new LinkedHashSet<>();
         for (JsonNode commit : p.path("commits"))
             for (String key : List.of("added", "modified", "removed"))
@@ -87,20 +94,22 @@ public class WebhookController {
         // 3. Atomic dedup: the primary key on delivery_id decides, not application code.
         //    A database error propagates as a 500, so GitHub retries instead of losing the event.
         int inserted = jdbc.sql("""
-                INSERT INTO events (delivery_id, repo, branch, author, files)
-                VALUES (:id, :repo, :branch, :author, CAST(:files AS jsonb))
+                INSERT INTO events (delivery_id, repo, branch, author, files, before_sha, after_sha)
+                VALUES (:id, :repo, :branch, :author, CAST(:files AS jsonb), :before, :after)
                 ON CONFLICT (delivery_id) DO NOTHING""")
                 .param("id", delivery)
                 .param("repo", repo)
                 .param("branch", branch)
                 .param("author", author)
+                .param("before", before)
+                .param("after", after)
                 .param("files", JSON.valueToTree(files).toString())
                 .update();
 
         if (inserted == 0) return ResponseEntity.ok().build(); // duplicate: stored once, broadcast once
 
         // 4. Broadcast only after the row is saved, so clients never see an event that isn't stored.
-        feed.publish(new Event(delivery, repo, branch, author, List.copyOf(files), Instant.now()));
+        feed.publish(new Event(delivery, repo, branch, author, List.copyOf(files), Instant.now(), after != null));
 
         // 5. Overlap warnings are best effort. The event is already stored and broadcast, and a retry
         //    would be deduplicated, so a failure here is logged instead of turned into a 500.
@@ -110,6 +119,10 @@ public class WebhookController {
             log.warn("Overlap check failed for delivery {}", delivery, e);
         }
         return ResponseEntity.status(201).build();
+    }
+
+    private static String sha(String value) {
+        return SHA.matcher(value).matches() ? value : null;
     }
 
     private String sign(byte[] body) {

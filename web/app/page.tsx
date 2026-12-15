@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
 const MAX_EVENTS = 100;
@@ -13,6 +13,7 @@ type Push = {
   author: string;
   files: string[];
   receivedAt: string;
+  diffAvailable: boolean;
 };
 
 type Overlap = {
@@ -24,6 +25,21 @@ type Overlap = {
   files: string[];
 };
 
+type FileDiff = {
+  filename: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch: string | null;
+};
+
+type Diff = { scope: "push" | "commit"; truncated: boolean; files: FileDiff[] };
+
+type DiffState =
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "ready"; diff: Diff };
+
 type Status = "connecting" | "live" | "reconnecting" | "offline";
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -33,10 +49,26 @@ const STATUS_LABEL: Record<Status, string> = {
   offline: "Offline",
 };
 
+const DIFF_ERRORS: Record<number, string> = {
+  404: "No diff available. The repository may be private (the server needs a GitHub token), or the commits no longer exist.",
+  503: "GitHub's rate limit was reached. Try again later.",
+  502: "GitHub could not be reached or returned an error.",
+};
+
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(`${API}${path}`);
   if (!res.ok) throw new Error(`${path} failed with ${res.status}`);
   return res.json();
+}
+
+async function loadDiff(delivery: string): Promise<DiffState> {
+  try {
+    const res = await fetch(`${API}/events/${encodeURIComponent(delivery)}/diff`);
+    if (res.ok) return { kind: "ready", diff: await res.json() };
+    return { kind: "error", message: DIFF_ERRORS[res.status] ?? "Could not load this diff." };
+  } catch {
+    return { kind: "error", message: "Could not reach the server." };
+  }
 }
 
 // Union by delivery ID (the stream and the history can both contain the same push), newest first.
@@ -46,6 +78,13 @@ function merge(prev: Push[], next: Push[]): Push[] {
   return [...byId.values()]
     .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt))
     .slice(0, MAX_EVENTS);
+}
+
+function lineClass(line: string): string {
+  if (line.startsWith("@@")) return "line hunk";
+  if (line.startsWith("+")) return "line add";
+  if (line.startsWith("-")) return "line del";
+  return "line";
 }
 
 function FileList({ files }: { files: string[] }) {
@@ -60,6 +99,93 @@ function FileList({ files }: { files: string[] }) {
       ))}
       {extra > 0 && <li className="muted">and {extra} more</li>}
     </ul>
+  );
+}
+
+function DiffPanel({ delivery, id }: { delivery: string; id: string }) {
+  const [state, setState] = useState<DiffState>({ kind: "loading" });
+
+  useEffect(() => {
+    let cancelled = false;
+    loadDiff(delivery).then((next) => {
+      if (!cancelled) setState(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [delivery]);
+
+  return (
+    <div id={id} className="diff">
+      {state.kind === "loading" && <p className="muted">Loading changes…</p>}
+      {state.kind === "error" && <p className="muted">{state.message}</p>}
+      {state.kind === "ready" && (
+        <>
+          {state.diff.scope === "commit" && (
+            <p className="muted">New branch: showing the latest commit only.</p>
+          )}
+          {state.diff.files.length === 0 && <p className="muted">GitHub reported no file changes.</p>}
+          {state.diff.files.map((f) => (
+            <section key={f.filename} className="file">
+              <h3>
+                <code>{f.filename}</code>{" "}
+                <span className="muted">
+                  {f.status}, +{f.additions} -{f.deletions}
+                </span>
+              </h3>
+              {f.patch ? (
+                <pre>
+                  {f.patch.split("\n").map((line, i) => (
+                    <span key={i} className={lineClass(line)}>
+                      {line}
+                    </span>
+                  ))}
+                </pre>
+              ) : (
+                <p className="muted">No preview available (binary or very large file).</p>
+              )}
+            </section>
+          ))}
+          {state.diff.truncated && (
+            <p className="muted">Only the first {state.diff.files.length} files are shown.</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function EventCard({ e, flagged }: { e: Push; flagged: boolean }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+
+  return (
+    <li className="card">
+      <div className="row">
+        <span>
+          <strong>{e.author}</strong> pushed to <code>{e.branch}</code> in {e.repo}
+        </span>
+        {flagged && <span className="badge">Overlap risk</span>}
+      </div>
+      <time className="muted" dateTime={e.receivedAt}>
+        {new Date(e.receivedAt).toLocaleString()}
+      </time>
+      <FileList files={e.files} />
+      {e.diffAvailable && (
+        <>
+          <button
+            type="button"
+            className="link-button"
+            aria-expanded={open}
+            aria-controls={panelId}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? "Hide changes" : "View changes"}
+          </button>
+          {open && <DiffPanel delivery={e.delivery} id={panelId} />}
+        </>
+      )}
+    </li>
   );
 }
 
@@ -136,18 +262,7 @@ export default function Dashboard() {
         ) : (
           <ul className="cards">
             {events.map((e) => (
-              <li key={e.delivery} className="card">
-                <div className="row">
-                  <span>
-                    <strong>{e.author}</strong> pushed to <code>{e.branch}</code> in {e.repo}
-                  </span>
-                  {flagged.has(`${e.repo}|${e.branch}`) && <span className="badge">Overlap risk</span>}
-                </div>
-                <time className="muted" dateTime={e.receivedAt}>
-                  {new Date(e.receivedAt).toLocaleString()}
-                </time>
-                <FileList files={e.files} />
-              </li>
+              <EventCard key={e.delivery} e={e} flagged={flagged.has(`${e.repo}|${e.branch}`)} />
             ))}
           </ul>
         )}

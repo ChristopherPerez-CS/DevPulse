@@ -17,7 +17,7 @@ Work in progress.
 | Live feed (`GET /events` + Server-Sent Events)           | Done    |
 | File-overlap detection across branches                   | Done    |
 | Next.js dashboard                                        | Done    |
-| Diff view (GitHub API)                                   | Planned |
+| Diff view (GitHub API)                                   | Done    |
 | Access control for the read endpoints                    | Planned |
 | Dockerfile, full-stack compose, deployment               | Planned |
 
@@ -73,6 +73,8 @@ Add a webhook in your GitHub repo: payload URL `https://<host>/webhook`, content
 | `DB_URL`, `DB_USER`, `DB_PASSWORD`       | Database connection                             | local `docker-compose.yml` values      |
 | `devpulse.allowed-origin`                | Origin allowed to read the feed from a browser  | `http://localhost:3000`                |
 | `NEXT_PUBLIC_API_URL` (dashboard)        | Where the dashboard finds the API               | `http://localhost:8080`                |
+| `DEVPULSE_GITHUB_TOKEN`                  | Optional GitHub token for the diff view (higher rate limit, private repos) | none |
+| `devpulse.github-api-url`                | GitHub API base URL (overridden in tests)       | `https://api.github.com`               |
 
 ## Tests
 
@@ -92,6 +94,7 @@ Docker must be running. The tests start a throwaway `postgres:16` container with
 | `GET /events?limit=50` | Most recent stored pushes, newest first (max 200)                           |
 | `GET /events/stream`   | Server-Sent Events: `push` for each new push, `overlap` for each new conflict |
 | `GET /overlaps`        | All current conflicts, one entry per pair of branches                       |
+| `GET /events/{delivery}/diff` | Changed files and patches for a push, fetched from GitHub and cached by commit ID |
 
 ### Webhook responses
 
@@ -117,6 +120,8 @@ Two pushes in the same repo overlap when they are on **different branches**, by 
 - **Server-Sent Events over WebSockets.** The feed only flows server to browser, so SSE is enough: plain HTTP, no extra dependency, and the browser reconnects automatically.
 - **State first, then the stream.** The dashboard loads `/events` and `/overlaps` on every (re)connection and then follows the stream, so a refresh or a dropped connection never leaves it stale.
 - **Plain SQL over an ORM.** The key queries are short and easier to reason about as SQL.
+- **Diffs cached by commit ID.** A diff between two commits never changes, so each one costs at most one GitHub API call and is then served from the database.
+- **No token needed for public repos.** The token is optional: it raises the GitHub rate limit from 60 to 5,000 requests per hour and unlocks private repos. It is read from an environment variable and never sent to the browser.
 
 ## Known limitations
 
@@ -124,3 +129,7 @@ Two pushes in the same repo overlap when they are on **different branches**, by 
 - GitHub doesn't report merges, so merged or deleted branches keep triggering warnings until the 7-day window passes.
 - GitHub includes at most 20 commits in a push payload, so very large pushes can undercount changed files.
 - Connected clients are tracked in one server's memory, so the live feed assumes a single instance. Scaling out would need a shared channel such as Postgres `LISTEN/NOTIFY`.
+- If a GitHub token is configured, the diff endpoint serves code from private repositories to anyone who can reach the server. Add access control before using a token on a public deployment.
+- Diffs show at most 50 files per push, and the first push to a new branch shows only its latest commit.
+- Authentication uses a personal access token. A GitHub App (short-lived, per-installation tokens that scale with the number of repositories) is the better production choice.
+- Unlike IDE-based tools such as GitLive, DevPulse only sees work that has been pushed to GitHub, not local or unpushed changes.
