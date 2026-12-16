@@ -19,7 +19,8 @@ Work in progress.
 | Next.js dashboard                                        | Done    |
 | Diff view (GitHub API)                                   | Done    |
 | Access control for the read endpoints                    | Done    |
-| Dockerfile, full-stack compose, deployment               | Planned |
+| Dockerfiles and full-stack compose (Caddy reverse proxy) | Done    |
+| Deployment and a real GitHub webhook test                | Planned |
 
 ## Stack
 
@@ -65,6 +66,19 @@ The second push raises an overlap warning on the dashboard.
 **Real GitHub events**
 
 Add a webhook in your GitHub repo: payload URL `https://<host>/webhook`, content type `application/json`, the same secret, and the **push** event. For local testing, expose the app with a tunnel such as smee.io or ngrok.
+
+## Run the full stack with Docker
+
+`docker-compose.prod.yml` builds and runs everything behind one address: PostgreSQL, the Spring Boot API, the Next.js dashboard, and a Caddy reverse proxy. Only the proxy is published; the database, API, and dashboard are reachable only inside the Docker network.
+
+```
+copy .env.example .env      # macOS/Linux: cp .env.example .env, then fill in the secrets
+docker compose -f docker-compose.prod.yml up --build
+```
+
+Open http://localhost. If port 80 is taken, set `HTTP_PORT=8088` and `PUBLIC_ORIGIN=http://localhost:8088` in `.env`.
+
+To deploy on a server with a domain name: point the domain's DNS at the server, open ports 80 and 443, and set `DOMAIN=<hostname>`, `PUBLIC_ORIGIN=https://<hostname>`, and `SESSION_COOKIE_SECURE=true`. Caddy obtains and renews the HTTPS certificate automatically. The GitHub webhook URL is `https://<hostname>/api/webhook`.
 
 ## Configuration
 
@@ -131,6 +145,9 @@ Two pushes in the same repo overlap when they are on **different branches**, by 
 - **Diffs cached by commit ID.** A diff between two commits never changes, so each one costs at most one GitHub API call and is then served from the database.
 - **No token needed for public repos.** The token is optional: it raises the GitHub rate limit from 60 to 5,000 requests per hour and unlocks private repos. It is read from an environment variable and never sent to the browser.
 - **Library for sessions, hand-written for the webhook.** Login and sessions use Spring Security (cookie is `HttpOnly` and `SameSite=Lax`, the password is bcrypt-hashed at startup and must be 12+ characters). The webhook signature check stays hand-written because it must run on the raw bytes before anything is parsed.
+- **One origin in production.** A Caddy reverse proxy serves the dashboard at `/` and the API at `/api`, so the session cookie is first-party, no cross-site CORS is involved, and the live stream is passed through unbuffered.
+- **Minimal images.** Multi-stage builds ship a JRE-only API image and a standalone Next.js server, both running as non-root users. CI builds both images on every push.
+
 
 ## Known limitations
 

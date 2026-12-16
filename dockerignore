@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+target
+web
+scripts
+*.md
+.env
+docker-compose*.yml
+Caddyfile

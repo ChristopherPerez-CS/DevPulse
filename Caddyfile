@@ -1,0 +1,14 @@
+{$DOMAIN:http://localhost} {
+    # The dashboard and the API share one origin, so the session cookie needs no cross-site setup.
+    handle_path /api/* {
+        # Do not buffer the live event stream.
+        reverse_proxy backend:8080 {
+            flush_interval -1
+        }
+    }
+
+    handle {
+        encode zstd gzip
+        reverse_proxy web:3000
+    }
+}
